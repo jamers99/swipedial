@@ -28,6 +28,13 @@ pub struct Dial {
     /// Travel (libinput units, ~1000 per inch) per step.
     #[serde(default = "default_distance")]
     pub distance: f64,
+    /// Speed sensitivity: travel is multiplied by 1 + acceleration × speed
+    /// (speed in units per ms, ~1-5 for a normal swipe). 0 = linear.
+    #[serde(default = "default_acceleration")]
+    pub acceleration: f64,
+    /// Upper bound for that multiplier.
+    #[serde(default = "default_max_gain")]
+    pub max_gain: f64,
     /// Up/right is positive by default; set to flip.
     #[serde(default)]
     pub invert: bool,
@@ -40,6 +47,12 @@ fn default_lock_distance() -> f64 {
 }
 fn default_distance() -> f64 {
     25.0
+}
+fn default_acceleration() -> f64 {
+    0.6
+}
+fn default_max_gain() -> f64 {
+    8.0
 }
 
 pub const DEFAULT_CONFIG: &str = include_str!("../config.example.toml");
@@ -62,6 +75,9 @@ impl Config {
         for d in &cfg.dials {
             if d.fingers < 3 || d.fingers > 5 {
                 return Err(format!("dial '{}': fingers must be 3-5 (libinput swipes)", d.name));
+            }
+            if d.acceleration < 0.0 || d.max_gain < 1.0 {
+                return Err(format!("dial '{}': acceleration must be >= 0, max_gain >= 1", d.name));
             }
             if d.distance <= 0.0 {
                 return Err(format!("dial '{}': distance must be positive", d.name));

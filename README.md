@@ -67,6 +67,7 @@ name = "volume"
 fingers = 4             # 3, 4 or 5
 axis = "vertical"       # or "horizontal"; up/right is positive
 distance = 25           # finger travel per step (~40 per mm); smaller = more sensitive
+acceleration = 0.6      # faster swipes cover more; 0 = linear
 command = "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {abs}%{sign}"
 ```
 

@@ -7,6 +7,11 @@
 #   axis      "vertical" or "horizontal"; up/right is positive
 #   distance  finger travel per step, in libinput units (~1000 per inch,
 #             ~40 per mm). Smaller = more sensitive. Default 25.
+#   acceleration  speed sensitivity: travel counts 1 + acceleration × speed
+#             times, speed in units per ms (~1-5 for a normal swipe), so a
+#             fast swipe covers much more than a slow one. 0 = linear.
+#             Default 0.6.
+#   max_gain  cap for that multiplier (default 8)
 #   invert    flip the direction (default false)
 #   command   run through `sh -c`. Placeholders:
 #               {delta}  signed step count, e.g. 3 or -2
@@ -25,6 +30,7 @@ name = "volume"
 fingers = 4
 axis = "vertical"
 distance = 25
+acceleration = 0.6
 command = "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {abs}%{sign}"
 
 # PulseAudio instead of PipeWire:

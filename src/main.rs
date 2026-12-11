@@ -136,8 +136,9 @@ enum Target {
     Undecided { x: f64, y: f64 },
     /// No dial for this swipe; ignore it.
     Ignored,
-    /// Driving dial `index`; `acc` is travel not yet turned into a step.
-    Dial { index: usize, acc: f64 },
+    /// Driving dial `index`; `acc` is travel not yet turned into a step,
+    /// `speed` the smoothed finger speed (units/ms), `last` the last event time.
+    Dial { index: usize, acc: f64, speed: f64, last: u64 },
 }
 
 struct Swipe {
@@ -218,10 +219,25 @@ fn main() {
                 Event::Gesture(GestureEvent::Swipe(GestureSwipeEvent::Update(u))) => {
                     let Some(sw) = swipe.as_mut() else { continue };
                     let (dx, dy) = (u.dx_unaccelerated(), u.dy_unaccelerated());
+                    let now = u.time_usec();
                     let (index, acc) = match &mut sw.target {
                         Target::Ignored => continue,
-                        Target::Dial { index, acc } => {
-                            *acc += along(&cfg.dials[*index], dx, dy);
+                        Target::Dial { index, acc, speed, last } => {
+                            let d = &cfg.dials[*index];
+                            let a = along(d, dx, dy);
+                            let dt_ms = now.saturating_sub(*last) as f64 / 1000.0;
+                            *last = now;
+                            if dt_ms > 0.0 {
+                                // Smooth over a few reports so one jittery
+                                // frame doesn't spike the volume.
+                                let inst = dx.hypot(dy) / dt_ms.max(1.0);
+                                *speed = 0.6 * *speed + 0.4 * inst;
+                            }
+                            let gain = (1.0 + d.acceleration * *speed).min(d.max_gain);
+                            if verbose {
+                                log!("{}: speed {:.2} gain {:.2}", d.name, *speed, gain);
+                            }
+                            *acc += a * gain;
                             (*index, acc)
                         }
                         Target::Undecided { x, y } => {
@@ -243,13 +259,16 @@ fn main() {
                             }
                             sw.target = match found {
                                 // The travel that picked the axis counts too.
-                                Some(index) => {
-                                    Target::Dial { index, acc: along(&cfg.dials[index], x, y) }
-                                }
+                                Some(index) => Target::Dial {
+                                    index,
+                                    acc: along(&cfg.dials[index], x, y),
+                                    speed: 0.0,
+                                    last: now,
+                                },
                                 None => Target::Ignored,
                             };
                             match &mut sw.target {
-                                Target::Dial { index, acc } => (*index, acc),
+                                Target::Dial { index, acc, .. } => (*index, acc),
                                 _ => continue,
                             }
                         }
