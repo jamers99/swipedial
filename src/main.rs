@@ -156,6 +156,38 @@ struct Gesture {
     target: Target,
 }
 
+/// How a gesture ended, so the next one can continue it.
+struct Ended {
+    time: u64,
+    fingers: i32,
+    target: Option<usize>,
+}
+
+/// A gesture that starts with fewer fingers this soon after another ended is
+/// the same swipe: touchpads (iptsd in particular) sometimes drop or jump one
+/// finger for a frame, and libinput then ends the gesture and starts a new
+/// one with the remaining fingers.
+const CONTINUE_US: u64 = 300_000;
+
+fn begin(fingers: i32, time: u64, prev: &Option<Ended>, verbose: bool, kind: &str) -> Gesture {
+    if let Some(p) = prev {
+        if fingers < p.fingers && time.saturating_sub(p.time) <= CONTINUE_US {
+            if verbose {
+                log!("{fingers}-finger {kind} begins, continuing {}-finger gesture", p.fingers);
+            }
+            let mut g = Gesture::new(p.fingers);
+            if let Some(index) = p.target {
+                g.target = Target::Dial { index, acc: 0.0, speed: 0.0, last: time };
+            }
+            return g;
+        }
+    }
+    if verbose {
+        log!("{fingers}-finger {kind} begins");
+    }
+    Gesture::new(fingers)
+}
+
 impl Gesture {
     fn new(fingers: i32) -> Gesture {
         Gesture { fingers, target: Target::Undecided { x: 0.0, y: 0.0 } }
@@ -265,6 +297,8 @@ const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
 const BTN_TOOL_QUADTAP: u16 = 0x14f;
 /// Finger travel (mm) beyond which a touch is no longer a tap.
 const TAP_MOVE_MM: f64 = 5.0;
+/// Taps closer together than this count once.
+const TAP_DEBOUNCE_MS: u128 = 350;
 
 fn tool_fingers(code: u16) -> Option<usize> {
     match code {
@@ -315,7 +349,7 @@ impl TapPad {
 
     /// Reads everything available; returns the finger count of each tap seen.
     /// Err means the device is gone.
-    fn read(&mut self, taps: &[Tap]) -> std::io::Result<Vec<u8>> {
+    fn read(&mut self, taps: &[Tap], verbose: bool) -> std::io::Result<Vec<u8>> {
         const SIZE: usize = std::mem::size_of::<libc::input_event>();
         let mut buf = [0u8; SIZE * 64];
         let mut found = Vec::new();
@@ -339,7 +373,7 @@ impl TapPad {
                     (EV_ABS, ABS_X) => self.pos.0 = ev.value,
                     (EV_ABS, ABS_Y) => self.pos.1 = ev.value,
                     (EV_SYN, 0) => {
-                        if let Some(f) = self.frame(taps) {
+                        if let Some(f) = self.frame(taps, verbose) {
                             found.push(f);
                         }
                     }
@@ -351,7 +385,7 @@ impl TapPad {
 
     /// End of an evdev frame: update the touch, and report a tap when the
     /// last finger lifts.
-    fn frame(&mut self, taps: &[Tap]) -> Option<u8> {
+    fn frame(&mut self, taps: &[Tap], verbose: bool) -> Option<u8> {
         let fingers = (1..=5).rev().find(|&f| self.tools[f]).unwrap_or(0) as u8;
         if fingers != self.last_fingers {
             self.last_fingers = fingers;
@@ -369,6 +403,10 @@ impl TapPad {
                 self.since = None;
                 let ms = start.elapsed().as_millis() as u64;
                 let most = self.most;
+                if verbose && taps.iter().any(|t| t.fingers == most) {
+                    let why = if self.spoiled { "moved or swiped" } else { "still" };
+                    log!("{most}-finger touch on {}: {ms} ms, {why}", self.sysname);
+                }
                 if self.spoiled {
                     return None;
                 }
@@ -430,6 +468,8 @@ fn main() {
     let mut runners: Vec<Runner> =
         cfg.dials.iter().map(|_| Runner { pending: 0, child: None }).collect();
     let mut gesture: Option<Gesture> = None;
+    let mut ended: Option<Ended> = None;
+    let mut last_tap: Option<Instant> = None;
     let mut pads: Vec<TapPad> = Vec::new();
     let mut tap_children: Vec<Child> = Vec::new();
     let mut touchpads = 0usize;
@@ -462,17 +502,11 @@ fn main() {
                 }
                 Event::Gesture(GestureEvent::Swipe(GestureSwipeEvent::Begin(b))) => {
                     began = true;
-                    if verbose {
-                        log!("{}-finger swipe begins", b.finger_count());
-                    }
-                    gesture = Some(Gesture::new(b.finger_count()));
+                    gesture = Some(begin(b.finger_count(), b.time_usec(), &ended, verbose, "swipe"));
                 }
                 Event::Gesture(GestureEvent::Pinch(GesturePinchEvent::Begin(b))) => {
                     began = true;
-                    if verbose {
-                        log!("{}-finger pinch begins", b.finger_count());
-                    }
-                    gesture = Some(Gesture::new(b.finger_count()));
+                    gesture = Some(begin(b.finger_count(), b.time_usec(), &ended, verbose, "pinch"));
                 }
                 Event::Gesture(GestureEvent::Swipe(GestureSwipeEvent::Update(u))) => {
                     if let Some(g) = gesture.as_mut() {
@@ -486,12 +520,11 @@ fn main() {
                         g.motion(&cfg, &mut runners, delta, u.time_usec(), verbose);
                     }
                 }
-                Event::Gesture(GestureEvent::Swipe(GestureSwipeEvent::End(_)))
-                | Event::Gesture(GestureEvent::Pinch(GesturePinchEvent::End(_))) => {
-                    if verbose {
-                        log!("gesture ends");
-                    }
-                    gesture = None;
+                Event::Gesture(GestureEvent::Swipe(GestureSwipeEvent::End(e))) => {
+                    ended = end(gesture.take(), e.time_usec(), verbose);
+                }
+                Event::Gesture(GestureEvent::Pinch(GesturePinchEvent::End(e))) => {
+                    ended = end(gesture.take(), e.time_usec(), verbose);
                 }
                 _ => {}
             }
@@ -504,9 +537,18 @@ fn main() {
             if began && pads[i].since.is_some() {
                 pads[i].spoiled = true;
             }
-            match pads[i].read(&cfg.taps) {
+            match pads[i].read(&cfg.taps, verbose) {
                 Ok(found) => {
                     for fingers in found {
+                        // A touchpad that drops every finger for one frame
+                        // would otherwise turn one tap into two.
+                        if last_tap.is_some_and(|t| t.elapsed().as_millis() < TAP_DEBOUNCE_MS) {
+                            if verbose {
+                                log!("{fingers}-finger tap ignored (too soon after the last)");
+                            }
+                            continue;
+                        }
+                        last_tap = Some(Instant::now());
                         for t in cfg.taps.iter().filter(|t| t.fingers == fingers) {
                             if verbose {
                                 log!("{fingers}-finger tap -> {}: {}", t.name, t.command);
@@ -550,6 +592,18 @@ fn main() {
             fail(&format!("poll: {}", std::io::Error::last_os_error()));
         }
     }
+}
+
+fn end(g: Option<Gesture>, time: u64, verbose: bool) -> Option<Ended> {
+    if verbose {
+        log!("gesture ends");
+    }
+    let g = g?;
+    let target = match g.target {
+        Target::Dial { index, .. } => Some(index),
+        _ => None,
+    };
+    Some(Ended { time, fingers: g.fingers, target })
 }
 
 /// Travel along the dial's axis; positive is up/right unless inverted.
@@ -600,7 +654,7 @@ mod tests {
             p.tools[fingers] = true;
         }
         p.pos = pos;
-        p.frame(t)
+        p.frame(t, false)
     }
 
     #[test]
@@ -647,5 +701,22 @@ mod tests {
         assert_eq!(step(&mut p, 0, (100, 100), &t), None);
         step(&mut p, 5, (100, 100), &t);
         assert_eq!(step(&mut p, 0, (100, 100), &t), None);
+    }
+
+    #[test]
+    fn dropped_finger_continues_gesture() {
+        let prev = Some(Ended { time: 1_000_000, fingers: 4, target: Some(0) });
+        // 3 fingers 100 ms later: same swipe, still on dial 0.
+        let g = begin(3, 1_100_000, &prev, false, "swipe");
+        assert_eq!(g.fingers, 4);
+        assert!(matches!(g.target, Target::Dial { index: 0, .. }));
+        // Too late, or more fingers: a new gesture.
+        assert_eq!(begin(3, 1_500_000, &prev, false, "swipe").fingers, 3);
+        assert_eq!(begin(5, 1_100_000, &prev, false, "swipe").fingers, 5);
+        // Previous 4-finger gesture never picked a dial: keep 4 fingers, undecided.
+        let prev = Some(Ended { time: 1_000_000, fingers: 4, target: None });
+        let g = begin(3, 1_050_000, &prev, false, "swipe");
+        assert_eq!(g.fingers, 4);
+        assert!(matches!(g.target, Target::Undecided { .. }));
     }
 }
