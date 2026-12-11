@@ -153,6 +153,8 @@ enum Target {
 /// movement of the fingers' centre, so both drive dials.
 struct Gesture {
     fingers: i32,
+    /// When the gesture began (libinput µs).
+    start: u64,
     target: Target,
 }
 
@@ -161,6 +163,7 @@ struct Ended {
     time: u64,
     fingers: i32,
     target: Option<usize>,
+    speed: f64,
 }
 
 /// A gesture that starts with fewer fingers this soon after another ended is
@@ -175,9 +178,9 @@ fn begin(fingers: i32, time: u64, prev: &Option<Ended>, verbose: bool, kind: &st
             if verbose {
                 log!("{fingers}-finger {kind} begins, continuing {}-finger gesture", p.fingers);
             }
-            let mut g = Gesture::new(p.fingers);
+            let mut g = Gesture::new(p.fingers, time);
             if let Some(index) = p.target {
-                g.target = Target::Dial { index, acc: 0.0, speed: 0.0, last: time };
+                g.target = Target::Dial { index, acc: 0.0, speed: p.speed, last: time };
             }
             return g;
         }
@@ -185,12 +188,12 @@ fn begin(fingers: i32, time: u64, prev: &Option<Ended>, verbose: bool, kind: &st
     if verbose {
         log!("{fingers}-finger {kind} begins");
     }
-    Gesture::new(fingers)
+    Gesture::new(fingers, time)
 }
 
 impl Gesture {
-    fn new(fingers: i32) -> Gesture {
-        Gesture { fingers, target: Target::Undecided { x: 0.0, y: 0.0 } }
+    fn new(fingers: i32, start: u64) -> Gesture {
+        Gesture { fingers, start, target: Target::Undecided { x: 0.0, y: 0.0 } }
     }
 
     fn motion(
@@ -211,9 +214,9 @@ impl Gesture {
                     // Smooth over a few reports so one jittery frame doesn't
                     // spike the value.
                     let inst = dx.hypot(dy) / dt_ms.max(1.0);
-                    *speed = 0.6 * *speed + 0.4 * inst;
+                    *speed = 0.5 * *speed + 0.5 * inst;
                 }
-                let gain = (1.0 + d.acceleration * *speed).min(d.max_gain);
+                let gain = gain(d, *speed);
                 if verbose {
                     log!("{}: speed {:.2} gain {:.2}", d.name, *speed, gain);
                 }
@@ -236,13 +239,19 @@ impl Gesture {
                     log!("{fingers}-finger {axis:?} -> {name}");
                 }
                 self.target = match found {
-                    // The travel that picked the axis counts too.
-                    Some(index) => Target::Dial {
-                        index,
-                        acc: along(&cfg.dials[index], x, y),
-                        speed: 0.0,
-                        last: now,
-                    },
+                    Some(index) => {
+                        // Quick swipes may give only a few reports after
+                        // this, so start from the speed of the opening travel
+                        // rather than ramping up from zero, and count that
+                        // travel (with its gain) too.
+                        let d = &cfg.dials[index];
+                        let ms = (now.saturating_sub(self.start) as f64 / 1000.0).max(1.0);
+                        let speed = x.hypot(y) / ms;
+                        if verbose {
+                            log!("{}: opening speed {:.2} gain {:.2}", d.name, speed, gain(d, speed));
+                        }
+                        Target::Dial { index, acc: along(d, x, y) * gain(d, speed), speed, last: now }
+                    }
                     None => Target::Ignored,
                 };
                 match &mut self.target {
@@ -599,11 +608,16 @@ fn end(g: Option<Gesture>, time: u64, verbose: bool) -> Option<Ended> {
         log!("gesture ends");
     }
     let g = g?;
-    let target = match g.target {
-        Target::Dial { index, .. } => Some(index),
-        _ => None,
+    let (target, speed) = match g.target {
+        Target::Dial { index, speed, .. } => (Some(index), speed),
+        _ => (None, 0.0),
     };
-    Some(Ended { time, fingers: g.fingers, target })
+    Some(Ended { time, fingers: g.fingers, target, speed })
+}
+
+/// Speed multiplier for a dial at `speed` units/ms.
+fn gain(d: &Dial, speed: f64) -> f64 {
+    (1.0 + d.acceleration * speed).min(d.max_gain)
 }
 
 /// Travel along the dial's axis; positive is up/right unless inverted.
@@ -705,7 +719,7 @@ mod tests {
 
     #[test]
     fn dropped_finger_continues_gesture() {
-        let prev = Some(Ended { time: 1_000_000, fingers: 4, target: Some(0) });
+        let prev = Some(Ended { time: 1_000_000, fingers: 4, target: Some(0), speed: 1.0 });
         // 3 fingers 100 ms later: same swipe, still on dial 0.
         let g = begin(3, 1_100_000, &prev, false, "swipe");
         assert_eq!(g.fingers, 4);
@@ -714,7 +728,7 @@ mod tests {
         assert_eq!(begin(3, 1_500_000, &prev, false, "swipe").fingers, 3);
         assert_eq!(begin(5, 1_100_000, &prev, false, "swipe").fingers, 5);
         // Previous 4-finger gesture never picked a dial: keep 4 fingers, undecided.
-        let prev = Some(Ended { time: 1_000_000, fingers: 4, target: None });
+        let prev = Some(Ended { time: 1_000_000, fingers: 4, target: None, speed: 0.0 });
         let g = begin(3, 1_050_000, &prev, false, "swipe");
         assert_eq!(g.fingers, 4);
         assert!(matches!(g.target, Target::Undecided { .. }));
