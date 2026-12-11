@@ -1,0 +1,20 @@
+[package]
+name = "swipedial"
+version = "0.1.0"
+edition = "2021"
+description = "Continuous touchpad swipe gestures (volume, brightness, anything) for Linux, via libinput"
+license = "MIT"
+readme = "README.md"
+keywords = ["touchpad", "gestures", "libinput", "volume", "wayland"]
+categories = ["command-line-utilities", "hardware-support"]
+
+[dependencies]
+input = "0.10"
+udev = "0.9"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[profile.release]
+lto = true
+strip = true

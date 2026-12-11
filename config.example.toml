@@ -1,0 +1,42 @@
+# swipedial config — copy to ~/.config/swipedial/config.toml
+#
+# Each [[dial]] turns a multi-finger swipe into a stream of steps while your
+# fingers move, like a volume knob. Moving back undoes steps.
+#
+#   fingers   3, 4 or 5
+#   axis      "vertical" or "horizontal"; up/right is positive
+#   distance  finger travel per step, in libinput units (~1000 per inch,
+#             ~40 per mm). Smaller = more sensitive. Default 40.
+#   invert    flip the direction (default false)
+#   command   run through `sh -c`. Placeholders:
+#               {delta}  signed step count, e.g. 3 or -2
+#               {abs}    step count without sign, e.g. 3
+#               {sign}   "+" or "-"
+#             Steps that pile up while a command is still running are merged
+#             into its next run, so slow commands never lag behind your fingers.
+#
+# Make sure your compositor/desktop does not also bind the same swipe.
+
+# Optional: travel before a swipe commits to vertical or horizontal (default 25).
+# lock_distance = 25
+
+[[dial]]
+name = "volume"
+fingers = 4
+axis = "vertical"
+distance = 40
+command = "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {abs}%{sign}"
+
+# PulseAudio instead of PipeWire:
+# command = "pactl set-sink-volume @DEFAULT_SINK@ {sign}{abs}%"
+
+# Omarchy (shows the Omarchy volume OSD):
+# command = "omarchy-audio-output-volume {sign}{abs}"
+
+# Screen brightness with brightnessctl:
+# [[dial]]
+# name = "brightness"
+# fingers = 4
+# axis = "horizontal"
+# distance = 40
+# command = "brightnessctl -q set {abs}%{sign}"

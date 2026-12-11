@@ -1,0 +1,13 @@
+[Unit]
+Description=swipedial - continuous touchpad swipe gestures
+Documentation=https://github.com/jamers99/swipedial
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/swipedial
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
