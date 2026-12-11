@@ -1,0 +1,2 @@
+# swipedial: binary runs setgid so only it can read touchpads
+z @BINDIR@/swipedial 2755 root swipedial -

@@ -1,4 +1,0 @@
-# swipedial: let the user logged in at the seat read touchpads (and only
-# touchpads), so swipedial can follow swipes without joining the "input" group,
-# which would expose keyboards too. Must sort before 73-seat-late.rules.
-ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", TAG+="uaccess"

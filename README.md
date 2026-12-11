@@ -8,9 +8,9 @@ volume, brightness, zoom, whatever takes a `+N` / `-N`.
 - Works with any touchpad libinput supports, under any Wayland compositor or X11
   (Hyprland, Sway, niri, GNOME, KDE…). It reads the touchpad itself, beside the
   compositor.
-- Reads **touchpads only**. Other input devices are refused before they are
-  opened, and the udev rule below grants access to touchpads only, so you don't
-  need to join the `input` group (which would expose your keyboard).
+- Reads **touchpads only**, read-only. Other input devices are refused before
+  they are opened. By default only the swipedial binary itself gets touchpad
+  access: no `input` group, and no other program you run can read them.
 - Tiny and idle when you're not swiping: a single Rust binary that sleeps on the
   libinput fd. Steps that arrive while a command is still running are merged
   into its next run, so slow commands never fall behind your fingers.
@@ -18,26 +18,38 @@ volume, brightness, zoom, whatever takes a `+N` / `-N`.
 ## Install
 
 ```sh
-cargo install --git https://github.com/jamers99/swipedial   # or: cargo build --release
-install -Dm755 ~/.cargo/bin/swipedial ~/.local/bin/swipedial
+git clone https://github.com/jamers99/swipedial && cd swipedial
+./install.sh            # builds with cargo, installs to /usr/local, enables the user service
 ```
 
-Let your login session read touchpads (one-time, needs root):
+Run it as your normal user; it uses `sudo` for the system files. Options:
 
-```sh
-sudo install -Dm644 dist/70-swipedial-touchpad.rules /etc/udev/rules.d/70-swipedial-touchpad.rules
-sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=input --action=change
-```
+- `--mode setgid` (default): only the swipedial binary can read touchpads. It
+  is installed setgid to a `swipedial` group, and a udev rule gives that group
+  read-only access to touchpads. Commands it runs drop the group again.
+- `--mode uaccess`: every program in your login session can read touchpads,
+  the same way your webcam and microphone already work. Simpler (no setgid
+  binary), slightly broader.
+- `--prefix DIR` (default `/usr/local`), `--no-build`, `--no-service`.
 
-Run it at login with the systemd user service:
+Remove with `./uninstall.sh` (`--purge` also deletes your config).
 
-```sh
-install -Dm644 dist/swipedial.service ~/.config/systemd/user/swipedial.service
-systemctl --user enable --now swipedial
-journalctl --user -u swipedial -f      # should list your touchpad
-```
+### Packaging
 
-(Or start `swipedial` from your compositor's autostart, e.g. Hyprland `exec-once`.)
+Everything is a plain file, so packages need no install scripts:
+
+| file | purpose |
+| --- | --- |
+| `/usr/bin/swipedial` | the daemon |
+| `/usr/lib/sysusers.d/swipedial.conf` | creates the `swipedial` group (setgid mode) |
+| `/usr/lib/tmpfiles.d/swipedial.conf` | makes the binary `root:swipedial 2755` (setgid mode) |
+| `/usr/lib/udev/rules.d/70-swipedial.rules` | touchpad access (rule differs per mode) |
+| `/usr/lib/systemd/user/swipedial.service` | user service, `WantedBy=graphical-session.target` |
+
+`./install.sh --prefix /usr --destdir "$pkgdir" --no-build` stages them. An
+Arch/Omarchy PKGBUILD is in `dist/arch/` (`cd dist/arch && makepkg -si`). After
+installing a package, enable it per user:
+`systemctl --user enable --now swipedial`.
 
 ## Configure
 

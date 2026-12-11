@@ -1,0 +1,4 @@
+# swipedial (setgid mode): give the "swipedial" group read-only access to
+# touchpads, and only touchpads. Only the setgid swipedial binary runs with that
+# group, so no other program you run gains access.
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", RUN+="/usr/bin/setfacl -m g:swipedial:r $env{DEVNAME}"

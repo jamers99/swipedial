@@ -13,6 +13,7 @@ use input::{Libinput, LibinputInterface};
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -51,18 +52,18 @@ impl LibinputInterface for TouchpadsOnly {
         if !is_touchpad(path) {
             return Err(libc::ENODEV);
         }
-        let acc = flags & libc::O_ACCMODE;
+        // Read-only, whatever libinput asks for: following swipes never needs
+        // to write to a touchpad, and the setgid install grants read only.
         OpenOptions::new()
             .custom_flags(flags & !libc::O_ACCMODE)
-            .read(acc == libc::O_RDONLY || acc == libc::O_RDWR)
-            .write(acc == libc::O_WRONLY || acc == libc::O_RDWR)
+            .read(true)
             .open(path)
             .map(OwnedFd::from)
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::PermissionDenied && !self.denied {
                     self.denied = true;
                     log!(
-                        "permission denied opening {} — install the udev rule (see README)",
+                        "permission denied opening {} — run install.sh (see README)",
                         path.display()
                     );
                 }
@@ -109,12 +110,20 @@ impl Runner {
         if verbose {
             log!("{}: {cmd}", dial.name);
         }
-        match Command::new("sh")
-            .arg("-c")
-            .arg(&cmd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(&cmd).stdin(Stdio::null()).stdout(Stdio::null());
+        // When installed setgid, commands must not inherit touchpad access:
+        // drop the effective and saved group back to the user's real group.
+        unsafe {
+            command.pre_exec(|| {
+                let gid = libc::getgid();
+                if libc::setresgid(gid, gid, gid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        match command.spawn()
         {
             Ok(c) => self.child = Some(c),
             Err(e) => log!("{}: failed to run command: {e}", dial.name),
