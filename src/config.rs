@@ -9,6 +9,21 @@ pub struct Config {
     pub lock_distance: f64,
     #[serde(default, rename = "dial")]
     pub dials: Vec<Dial>,
+    #[serde(default, rename = "tap")]
+    pub taps: Vec<Tap>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tap {
+    #[serde(default)]
+    pub name: String,
+    pub fingers: u8,
+    /// Longest touch, first finger down to last finger up, that counts as a tap.
+    #[serde(default = "default_tap_ms")]
+    pub max_ms: u64,
+    /// Shell command to run on the tap.
+    pub command: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -54,6 +69,9 @@ fn default_acceleration() -> f64 {
 fn default_max_gain() -> f64 {
     8.0
 }
+fn default_tap_ms() -> u64 {
+    300
+}
 
 pub const DEFAULT_CONFIG: &str = include_str!("../config.example.toml");
 
@@ -82,6 +100,15 @@ impl Config {
             if d.distance <= 0.0 {
                 return Err(format!("dial '{}': distance must be positive", d.name));
             }
+        }
+        for t in &cfg.taps {
+            // libinput already turns 1-3 finger taps into clicks.
+            if t.fingers < 4 || t.fingers > 5 {
+                return Err(format!("tap '{}': fingers must be 4 or 5", t.name));
+            }
+        }
+        if cfg.dials.is_empty() && cfg.taps.is_empty() {
+            return Err("no [[dial]] or [[tap]] entries in config".into());
         }
         Ok((cfg, used))
     }

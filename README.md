@@ -1,6 +1,6 @@
 # swipedial
 
-Continuous touchpad swipe gestures for Linux. Swipe four fingers up and the
+Continuous touchpad swipe gestures for Linux, plus four and five-finger taps. Swipe four fingers up and the
 volume follows your fingers, like on Windows or macOS, instead of jumping 5% per
 swipe. Move back and it goes back down. Any command can be driven this way:
 volume, brightness, zoom, whatever takes a `+N` / `-N`.
@@ -70,6 +70,19 @@ distance = 25           # finger travel per step (~40 per mm); smaller = more se
 acceleration = 0.6      # faster swipes cover more; 0 = linear
 command = "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {abs}%{sign}"
 ```
+
+Taps of four or five fingers can run a command too (libinput only does
+one to three, as clicks):
+
+```toml
+[[tap]]
+name = "play-pause"
+fingers = 4
+command = "playerctl play-pause"
+```
+
+A touch counts as a tap when every finger lifts within `max_ms` (default
+300), without moving more than ~5 mm or turning into a swipe.
 
 `{delta}` (signed, e.g. `-2`), `{abs}` (`2`) and `{sign}` (`-`) are replaced
 with the step count. The example config has PulseAudio, Omarchy and
