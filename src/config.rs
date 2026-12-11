@@ -39,7 +39,7 @@ fn default_lock_distance() -> f64 {
     25.0
 }
 fn default_distance() -> f64 {
-    40.0
+    25.0
 }
 
 pub const DEFAULT_CONFIG: &str = include_str!("../config.example.toml");

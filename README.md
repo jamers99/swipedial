@@ -66,7 +66,7 @@ swipedial --print-config > ~/.config/swipedial/config.toml
 name = "volume"
 fingers = 4             # 3, 4 or 5
 axis = "vertical"       # or "horizontal"; up/right is positive
-distance = 40           # finger travel per step (~40 per mm); smaller = more sensitive
+distance = 25           # finger travel per step (~40 per mm); smaller = more sensitive
 command = "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {abs}%{sign}"
 ```
 
