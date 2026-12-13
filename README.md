@@ -19,6 +19,7 @@ read the touchpad, and nothing else. Remove it with `./uninstall.sh`.
 ## Configure
 
 ```sh
+mkdir -p ~/.config/swipedial
 swipedial --print-config > ~/.config/swipedial/config.toml
 systemctl --user restart swipedial   # after each edit
 ```
