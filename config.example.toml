@@ -1,63 +1,36 @@
 # swipedial config — copy to ~/.config/swipedial/config.toml
 #
-# Each [[dial]] turns a multi-finger swipe into a stream of steps while your
-# fingers move, like a volume knob. Moving back undoes steps.
+# Each [[dial]] turns a multi-finger swipe into steps while your fingers move,
+# like a volume knob; moving back undoes steps.
 #
-#   fingers   3, 4 or 5
-#   axis      "vertical" or "horizontal"; up/right is positive
-#   distance  finger travel per step, in libinput units (~1000 per inch,
-#             ~40 per mm). Smaller = more sensitive. Default 25.
-#   acceleration  speed sensitivity: travel counts 1 + acceleration × speed
-#             times, speed in units per ms (~1-5 for a normal swipe), so a
-#             fast swipe covers much more than a slow one. 0 = linear.
-#             Default 0.6.
-#   max_gain  cap for that multiplier (default 8)
-#   invert    flip the direction (default false)
-#   command   run through `sh -c`. Placeholders:
-#               {delta}  signed step count, e.g. 3 or -2
-#               {abs}    step count without sign, e.g. 3
-#               {sign}   "+" or "-"
-#             Steps that pile up while a command is still running are merged
-#             into its next run, so slow commands never lag behind your fingers.
+#   fingers       3, 4 or 5
+#   axis          "vertical" or "horizontal"; up/right is positive
+#   distance      finger travel per step (~40 per mm); smaller = more sensitive.
+#                 Default 25.
+#   acceleration  faster swipes cover more: travel counts 1 + acceleration ×
+#                 speed times (a normal swipe is ~1). 0 = linear. Default 0.6.
+#   command       run through `sh -c`; {abs} and {sign} become the step count
+#                 and direction, e.g. 3 and "-". Steps that arrive while it is
+#                 still running are merged into its next run.
 #
-# Make sure your compositor/desktop does not also bind the same swipe.
+# Turn off your desktop's own gesture for the same swipe.
 
-# Optional: travel before a swipe commits to vertical or horizontal (default 25).
-# lock_distance = 25
+# Command for a quick four-finger tap (not a swipe). Keep this above the first
+# [[dial]], or TOML reads it as part of that dial.
+# tap = "playerctl play-pause"
+# Omarchy: tap = "omarchy-shell media playPause"
 
 [[dial]]
-name = "volume"
 fingers = 4
 axis = "vertical"
 distance = 25
 acceleration = 0.6
 command = "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {abs}%{sign}"
+# PulseAudio:  command = "pactl set-sink-volume @DEFAULT_SINK@ {sign}{abs}%"
+# Omarchy:     command = "omarchy-audio-output-volume {sign}{abs}"
 
-# PulseAudio instead of PipeWire:
-# command = "pactl set-sink-volume @DEFAULT_SINK@ {sign}{abs}%"
-
-# Omarchy (shows the Omarchy volume OSD):
-# command = "omarchy-audio-output-volume {sign}{abs}"
-
-# Screen brightness with brightnessctl:
+# Screen brightness:
 # [[dial]]
-# name = "brightness"
 # fingers = 4
 # axis = "horizontal"
-# distance = 40
 # command = "brightnessctl -q set {abs}%{sign}"
-
-# Each [[tap]] runs a command when that many fingers touch and lift quickly
-# without moving (more than ~5 mm) or swiping. libinput already turns 1-3
-# finger taps into clicks, so fingers must be 4 or 5.
-#
-#   fingers   4 or 5
-#   max_ms    longest touch that still counts as a tap (default 300)
-#   command   run through `sh -c`
-#
-# [[tap]]
-# name = "play-pause"
-# fingers = 4
-# command = "playerctl play-pause"
-# Omarchy:
-# command = "omarchy-shell media playPause"

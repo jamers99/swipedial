@@ -25,14 +25,12 @@ systemctl --user restart swipedial   # after each edit
 ```
 
 ```toml
+tap = "playerctl play-pause"   # four-finger tap
+
 [[dial]]
 fingers = 4
 axis = "vertical"
 command = "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {abs}%{sign}"
-
-[[tap]]
-fingers = 4
-command = "playerctl play-pause"
 ```
 
 The example config explains sensitivity and the other settings.
