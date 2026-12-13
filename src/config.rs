@@ -87,15 +87,23 @@ impl Config {
             _ => (DEFAULT_CONFIG.to_string(), None),
         };
         let cfg: Config = toml::from_str(&text).map_err(|e| {
-            let src = used.as_ref().map_or("built-in config".into(), |p| p.display().to_string());
+            let src = used
+                .as_ref()
+                .map_or("built-in config".into(), |p| p.display().to_string());
             format!("{src}: {e}")
         })?;
         for d in &cfg.dials {
             if d.fingers < 3 || d.fingers > 5 {
-                return Err(format!("dial '{}': fingers must be 3-5 (libinput swipes)", d.name));
+                return Err(format!(
+                    "dial '{}': fingers must be 3-5 (libinput swipes)",
+                    d.name
+                ));
             }
             if d.acceleration < 0.0 || d.max_gain < 1.0 {
-                return Err(format!("dial '{}': acceleration must be >= 0, max_gain >= 1", d.name));
+                return Err(format!(
+                    "dial '{}': acceleration must be >= 0, max_gain >= 1",
+                    d.name
+                ));
             }
             if d.distance <= 0.0 {
                 return Err(format!("dial '{}': distance must be positive", d.name));

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Install swipedial. Run as your normal user; sudo is used for system files.
+# Install or uninstall swipedial. Run as your normal user; sudo is used for
+# system files.
 #
 #   ./install.sh                     build, install to /usr/local, setgid mode, enable service
 #   ./install.sh --mode uaccess      let your whole login session read touchpads instead
 #   ./install.sh --prefix /usr --destdir "$pkgdir" --no-build   stage files for a package
+#   ./install.sh --uninstall [--purge]   remove (--purge also deletes your config)
 #
 # Modes:
 #   setgid   (default) only the swipedial binary can read touchpads. It runs
@@ -13,8 +15,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-prefix=/usr/local destdir= mode=setgid build=1 service=1
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+prefix=/usr/local destdir= mode=setgid build=1 service=1 uninstall=0 purge=0
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 while (($#)); do
   case $1 in
     --prefix) prefix=${2:?}; shift ;;
@@ -22,6 +24,8 @@ while (($#)); do
     --mode) mode=${2:?}; shift ;;
     --no-build) build=0 ;;
     --no-service) service=0 ;;
+    --uninstall) uninstall=1 ;;
+    --purge) purge=1 ;;
     -h|--help) usage ;;
     *) echo "unknown option: $1" >&2; usage 1 ;;
   esac
@@ -29,9 +33,16 @@ while (($#)); do
 done
 [[ $mode == setgid || $mode == uaccess ]] || { echo "--mode must be setgid or uaccess" >&2; exit 1; }
 
+# Everything swipedial installs. udev and systemd search .../lib, not
+# /usr/local/share.
 bindir=$prefix/bin libdir=$prefix/lib
-# udev and systemd do not search /usr/local/share, only .../lib.
-rulesdir=$libdir/udev/rules.d
+D=$destdir
+bin_path=$D$bindir/swipedial
+unit_path=$D$libdir/systemd/user/swipedial.service
+rules_path=$D$libdir/udev/rules.d/70-swipedial.rules
+sysusers_path=$D$libdir/sysusers.d/swipedial.conf
+tmpfiles_path=$D$libdir/tmpfiles.d/swipedial.conf
+doc_dir=$D$prefix/share/doc/swipedial
 
 # Staging into a package: just lay files out, activate nothing.
 if [[ -n $destdir ]]; then
@@ -39,6 +50,39 @@ if [[ -n $destdir ]]; then
   service=0
 elif ((EUID == 0)); then
   echo "run as your normal user (sudo is used where needed)" >&2; exit 1
+fi
+
+# Device ACLs outlive the udev rule that set them, so before re-applying
+# rules take every swipedial grant (either mode's) off present touchpads;
+# the trigger then re-adds whatever the installed rule says.
+reapply_touchpad_access() {
+  local syspath dev
+  for syspath in $(udevadm trigger --dry-run --verbose --subsystem-match=input \
+      --sysname-match='event*' --property-match=ID_INPUT_TOUCHPAD=1); do
+    dev=/dev/input/${syspath##*/}
+    sudo setfacl -x g:swipedial "$dev" 2>/dev/null || true
+    sudo setfacl -x "u:$(id -un)" "$dev" 2>/dev/null || true
+  done
+  sudo udevadm control --reload
+  sudo udevadm trigger --subsystem-match=input --property-match=ID_INPUT_TOUCHPAD=1 --action=change
+  sudo udevadm settle
+}
+
+drop_group() {
+  if getent group swipedial >/dev/null; then sudo groupdel swipedial; fi
+}
+
+if ((uninstall)); then
+  if [[ -z $destdir ]]; then systemctl --user disable --now swipedial 2>/dev/null || true; fi
+  sudo rm -f "$bin_path" "$unit_path" "$rules_path" "$sysusers_path" "$tmpfiles_path"
+  sudo rm -rf "$doc_dir"
+  [[ -n $destdir ]] && exit 0
+  systemctl --user daemon-reload
+  reapply_touchpad_access
+  drop_group
+  ((purge)) && rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/swipedial"
+  echo "swipedial removed"
+  exit 0
 fi
 
 if ((build)); then
@@ -51,44 +95,31 @@ if [[ $mode == setgid && -z $destdir ]] && ! command -v setfacl >/dev/null; then
 fi
 
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-sed "s|@BINDIR@|$bindir|g" dist/swipedial.service.in > "$tmp/swipedial.service"
-sed "s|@BINDIR@|$bindir|g" dist/tmpfiles.conf.in > "$tmp/tmpfiles.conf"
+for f in swipedial.service tmpfiles.conf; do
+  sed "s|@BINDIR@|$bindir|g" "dist/$f.in" > "$tmp/$f"
+done
 
-D=$destdir
 echo "installing ($mode mode) to ${D}${prefix}"
-sudo install -Dm755 "$bin" "$D$bindir/swipedial"
-sudo install -Dm644 "$tmp/swipedial.service" "$D$libdir/systemd/user/swipedial.service"
-sudo install -Dm644 "dist/70-swipedial-$mode.rules" "$D$rulesdir/70-swipedial.rules"
-sudo install -Dm644 config.example.toml "$D$prefix/share/doc/swipedial/config.example.toml"
+sudo install -Dm755 "$bin" "$bin_path"
+sudo install -Dm644 "$tmp/swipedial.service" "$unit_path"
+sudo install -Dm644 "dist/70-swipedial-$mode.rules" "$rules_path"
+sudo install -Dm644 config.example.toml "$doc_dir/config.example.toml"
 if [[ $mode == setgid ]]; then
-  sudo install -Dm644 dist/sysusers.conf "$D$libdir/sysusers.d/swipedial.conf"
-  sudo install -Dm644 "$tmp/tmpfiles.conf" "$D$libdir/tmpfiles.d/swipedial.conf"
+  sudo install -Dm644 dist/sysusers.conf "$sysusers_path"
+  sudo install -Dm644 "$tmp/tmpfiles.conf" "$tmpfiles_path"
 else
-  sudo rm -f "$D$libdir/sysusers.d/swipedial.conf" "$D$libdir/tmpfiles.d/swipedial.conf"
+  sudo rm -f "$sysusers_path" "$tmpfiles_path"
 fi
 [[ -n $destdir ]] && { echo "staged in $destdir"; exit 0; }
 
 # Activate: create the group and set the setgid bit (what a package manager's
-# sysusers/tmpfiles hooks do), then re-apply udev rules to present touchpads.
+# sysusers/tmpfiles hooks do), then re-apply touchpad access.
 if [[ $mode == setgid ]]; then
-  sudo systemd-sysusers "$libdir/sysusers.d/swipedial.conf"
-  sudo systemd-tmpfiles --create "$libdir/tmpfiles.d/swipedial.conf"
-  # Coming from uaccess mode: take your user's access back off touchpads.
-  for dev in /dev/input/event*; do
-    udevadm info -q property "$dev" 2>/dev/null | grep -qx ID_INPUT_TOUCHPAD=1 &&
-      sudo setfacl -x "u:$(id -un)" "$dev" 2>/dev/null || true
-  done
-else
-  # Coming from setgid mode: take the group's access back off touchpads.
-  getent group swipedial >/dev/null && for dev in /dev/input/event*; do
-    udevadm info -q property "$dev" 2>/dev/null | grep -qx ID_INPUT_TOUCHPAD=1 &&
-      sudo setfacl -x g:swipedial "$dev" 2>/dev/null || true
-  done
-  getent group swipedial >/dev/null && sudo groupdel swipedial || true
+  sudo systemd-sysusers "$sysusers_path"
+  sudo systemd-tmpfiles --create "$tmpfiles_path"
 fi
-sudo udevadm control --reload
-sudo udevadm trigger --subsystem-match=input --property-match=ID_INPUT_TOUCHPAD=1 --action=change
-sudo udevadm settle
+reapply_touchpad_access
+[[ $mode == uaccess ]] && drop_group
 
 if ((service)); then
   systemctl --user daemon-reload

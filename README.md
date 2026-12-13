@@ -32,7 +32,7 @@ Run it as your normal user; it uses `sudo` for the system files. Options:
   binary), slightly broader.
 - `--prefix DIR` (default `/usr/local`), `--no-build`, `--no-service`.
 
-Remove with `./uninstall.sh` (`--purge` also deletes your config).
+Remove with `./uninstall.sh` (same as `./install.sh --uninstall`; `--purge` also deletes your config).
 
 ### Packaging
 

@@ -19,7 +19,6 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
 
 const USAGE: &str = "\
 usage: swipedial [options]
@@ -44,11 +43,14 @@ struct TouchpadsOnly {
 }
 
 fn is_touchpad(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
     let Ok(dev) = udev::Device::from_devnum(udev::DeviceType::Character, meta.rdev()) else {
         return false;
     };
-    dev.property_value("ID_INPUT_TOUCHPAD").is_some_and(|v| v == "1")
+    dev.property_value("ID_INPUT_TOUCHPAD")
+        .is_some_and(|v| v == "1")
 }
 
 /// Read-only, whatever libinput asks for: following gestures never needs to
@@ -68,7 +70,10 @@ impl LibinputInterface for TouchpadsOnly {
         open_touchpad(path, flags).map(OwnedFd::from).map_err(|e| {
             if e.kind() == std::io::ErrorKind::PermissionDenied && !self.denied {
                 self.denied = true;
-                log!("permission denied opening {} — run install.sh (see README)", path.display());
+                log!(
+                    "permission denied opening {} — run install.sh (see README)",
+                    path.display()
+                );
             }
             e.raw_os_error().unwrap_or(libc::EIO)
         })
@@ -84,7 +89,11 @@ impl LibinputInterface for TouchpadsOnly {
 /// user's real group.
 fn spawn_shell(cmd: &str) -> std::io::Result<Child> {
     let mut command = Command::new("sh");
-    command.arg("-c").arg(cmd).stdin(Stdio::null()).stdout(Stdio::null());
+    command
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
     unsafe {
         command.pre_exec(|| {
             let gid = libc::getgid();
@@ -97,29 +106,21 @@ fn spawn_shell(cmd: &str) -> std::io::Result<Child> {
     command.spawn()
 }
 
+fn running(c: &mut Child) -> bool {
+    matches!(c.try_wait(), Ok(None))
+}
+
 /// Runs a dial's command, merging steps that arrive while the previous run is
 /// still going so a slow command never lags behind the fingers.
+#[derive(Default)]
 struct Runner {
     pending: i64,
     child: Option<Child>,
 }
 
 impl Runner {
-    fn busy(&mut self) -> bool {
-        match &mut self.child {
-            Some(c) => match c.try_wait() {
-                Ok(None) => true,
-                _ => {
-                    self.child = None;
-                    false
-                }
-            },
-            None => false,
-        }
-    }
-
     fn flush(&mut self, dial: &Dial, verbose: bool) {
-        if self.pending == 0 || self.busy() {
+        if self.pending == 0 || self.child.as_mut().is_some_and(running) {
             return;
         }
         let steps = std::mem::take(&mut self.pending);
@@ -131,10 +132,9 @@ impl Runner {
         if verbose {
             log!("{}: {cmd}", dial.name);
         }
-        match spawn_shell(&cmd) {
-            Ok(c) => self.child = Some(c),
-            Err(e) => log!("{}: failed to run command: {e}", dial.name),
-        }
+        self.child = spawn_shell(&cmd)
+            .map_err(|e| log!("{}: failed to run command: {e}", dial.name))
+            .ok();
     }
 }
 
@@ -145,7 +145,12 @@ enum Target {
     Ignored,
     /// Driving dial `index`; `acc` is travel not yet turned into a step,
     /// `speed` the smoothed finger speed (units/ms), `last` the last event time.
-    Dial { index: usize, acc: f64, speed: f64, last: u64 },
+    Dial {
+        index: usize,
+        acc: f64,
+        speed: f64,
+        last: u64,
+    },
 }
 
 /// A multi-finger gesture in progress. libinput calls it a swipe or, when the
@@ -158,44 +163,40 @@ struct Gesture {
     target: Target,
 }
 
-/// How a gesture ended, so the next one can continue it.
-struct Ended {
-    time: u64,
-    fingers: i32,
-    target: Option<usize>,
-    speed: f64,
-}
+/// Touchpads (iptsd in particular) sometimes drop or jump a finger for a
+/// frame. libinput then ends the gesture and starts a new one with the
+/// remaining fingers, and the kernel briefly reports no fingers at all. A
+/// contact that resumes within this window is the same contact.
+const DROPOUT_US: u64 = 300_000;
 
-/// A gesture that starts with fewer fingers this soon after another ended is
-/// the same swipe: touchpads (iptsd in particular) sometimes drop or jump one
-/// finger for a frame, and libinput then ends the gesture and starts a new
-/// one with the remaining fingers.
-const CONTINUE_US: u64 = 300_000;
-
-fn begin(fingers: i32, time: u64, prev: &Option<Ended>, verbose: bool, kind: &str) -> Gesture {
-    if let Some(p) = prev {
-        if fingers < p.fingers && time.saturating_sub(p.time) <= CONTINUE_US {
+/// Starts a gesture, or resumes the one that just ended if this is it
+/// coming back with a finger missing.
+fn begin(fingers: i32, time: u64, prev: Option<(u64, Gesture)>, verbose: bool) -> Gesture {
+    if let Some((ended, mut g)) = prev {
+        if fingers < g.fingers && time.saturating_sub(ended) <= DROPOUT_US {
             if verbose {
-                log!("{fingers}-finger {kind} begins, continuing {}-finger gesture", p.fingers);
+                log!(
+                    "{fingers}-finger gesture begins, continuing {}-finger gesture",
+                    g.fingers
+                );
             }
-            let mut g = Gesture::new(p.fingers, time);
-            if let Some(index) = p.target {
-                g.target = Target::Dial { index, acc: 0.0, speed: p.speed, last: time };
+            if let Target::Dial { last, .. } = &mut g.target {
+                *last = time;
             }
             return g;
         }
     }
     if verbose {
-        log!("{fingers}-finger {kind} begins");
+        log!("{fingers}-finger gesture begins");
     }
-    Gesture::new(fingers, time)
+    Gesture {
+        fingers,
+        start: time,
+        target: Target::Undecided { x: 0.0, y: 0.0 },
+    }
 }
 
 impl Gesture {
-    fn new(fingers: i32, start: u64) -> Gesture {
-        Gesture { fingers, start, target: Target::Undecided { x: 0.0, y: 0.0 } }
-    }
-
     fn motion(
         &mut self,
         cfg: &Config,
@@ -204,9 +205,14 @@ impl Gesture {
         now: u64,
         verbose: bool,
     ) {
-        let (index, acc) = match &mut self.target {
-            Target::Ignored => return,
-            Target::Dial { index, acc, speed, last } => {
+        match &mut self.target {
+            Target::Ignored => {}
+            Target::Dial {
+                index,
+                acc,
+                speed,
+                last,
+            } => {
                 let d = &cfg.dials[*index];
                 let dt_ms = now.saturating_sub(*last) as f64 / 1000.0;
                 *last = now;
@@ -221,7 +227,7 @@ impl Gesture {
                     log!("{}: speed {:.2} gain {:.2}", d.name, *speed, gain);
                 }
                 *acc += along(d, dx, dy) * gain;
-                (*index, acc)
+                emit(cfg, runners, *index, acc, verbose);
             }
             Target::Undecided { x, y } => {
                 *x += dx;
@@ -230,10 +236,16 @@ impl Gesture {
                 if x.abs().max(y.abs()) < cfg.lock_distance {
                     return;
                 }
-                let axis = if y.abs() >= x.abs() { Axis::Vertical } else { Axis::Horizontal };
+                let axis = if y.abs() >= x.abs() {
+                    Axis::Vertical
+                } else {
+                    Axis::Horizontal
+                };
                 let fingers = self.fingers;
-                let found =
-                    cfg.dials.iter().position(|d| d.fingers == fingers && d.axis == axis);
+                let found = cfg
+                    .dials
+                    .iter()
+                    .position(|d| d.fingers == fingers && d.axis == axis);
                 if verbose {
                     let name = found.map_or("(no dial)", |i| cfg.dials[i].name.as_str());
                     log!("{fingers}-finger {axis:?} -> {name}");
@@ -248,26 +260,85 @@ impl Gesture {
                         let ms = (now.saturating_sub(self.start) as f64 / 1000.0).max(1.0);
                         let speed = x.hypot(y) / ms;
                         if verbose {
-                            log!("{}: opening speed {:.2} gain {:.2}", d.name, speed, gain(d, speed));
+                            log!(
+                                "{}: opening speed {:.2} gain {:.2}",
+                                d.name,
+                                speed,
+                                gain(d, speed)
+                            );
                         }
-                        Target::Dial { index, acc: along(d, x, y) * gain(d, speed), speed, last: now }
+                        let mut acc = along(d, x, y) * gain(d, speed);
+                        emit(cfg, runners, index, &mut acc, verbose);
+                        Target::Dial {
+                            index,
+                            acc,
+                            speed,
+                            last: now,
+                        }
                     }
                     None => Target::Ignored,
                 };
-                match &mut self.target {
-                    Target::Dial { index, acc, .. } => (*index, acc),
-                    _ => return,
-                }
             }
-        };
-        let d = &cfg.dials[index];
-        let steps = (*acc / d.distance).trunc();
-        if steps != 0.0 {
-            *acc -= steps * d.distance;
-            runners[index].pending += steps as i64;
-            runners[index].flush(d, verbose);
         }
     }
+}
+
+/// Turns whole steps of `acc` into pending steps for dial `index`.
+fn emit(cfg: &Config, runners: &mut [Runner], index: usize, acc: &mut f64, verbose: bool) {
+    let d = &cfg.dials[index];
+    let steps = (*acc / d.distance).trunc();
+    if steps != 0.0 {
+        *acc -= steps * d.distance;
+        runners[index].pending += steps as i64;
+        runners[index].flush(d, verbose);
+    }
+}
+
+/// Speed multiplier for a dial at `speed` units/ms.
+fn gain(d: &Dial, speed: f64) -> f64 {
+    (1.0 + d.acceleration * speed).min(d.max_gain)
+}
+
+/// Travel along the dial's axis; positive is up/right unless inverted.
+fn along(d: &Dial, dx: f64, dy: f64) -> f64 {
+    let v = match d.axis {
+        Axis::Vertical => -dy,
+        Axis::Horizontal => dx,
+    };
+    if d.invert {
+        -v
+    } else {
+        v
+    }
+}
+
+/// The parts of a swipe or pinch event that drive dials.
+enum Phase {
+    Begin(i32),
+    Update(f64, f64),
+    End,
+}
+
+fn phase(event: &GestureEvent) -> Option<(Phase, u64)> {
+    Some(match event {
+        GestureEvent::Swipe(GestureSwipeEvent::Begin(e)) => {
+            (Phase::Begin(e.finger_count()), e.time_usec())
+        }
+        GestureEvent::Pinch(GesturePinchEvent::Begin(e)) => {
+            (Phase::Begin(e.finger_count()), e.time_usec())
+        }
+        GestureEvent::Swipe(GestureSwipeEvent::Update(e)) => (
+            Phase::Update(e.dx_unaccelerated(), e.dy_unaccelerated()),
+            e.time_usec(),
+        ),
+        GestureEvent::Pinch(GesturePinchEvent::Update(e)) => (
+            Phase::Update(e.dx_unaccelerated(), e.dy_unaccelerated()),
+            e.time_usec(),
+        ),
+        GestureEvent::Swipe(GestureSwipeEvent::End(e)) => (Phase::End, e.time_usec()),
+        GestureEvent::Pinch(GesturePinchEvent::End(e)) => (Phase::End, e.time_usec()),
+        _ => return None,
+    })
 }
 
 /// Watches one touchpad's raw evdev stream for multi-finger taps. libinput
@@ -282,16 +353,17 @@ struct TapPad {
     tools: [bool; 6],
     /// Latest ABS_X/ABS_Y (the position of one of the fingers).
     pos: (i32, i32),
-    /// Current touch: when the first finger landed and the most fingers seen.
-    since: Option<Instant>,
-    most: u8,
+    /// Current touch: when the first finger landed (µs) and the most fingers.
+    touch: Option<(u64, u8)>,
     /// Finger count and position at the last change of finger count; movement
     /// is measured from here, so a different finger taking over ABS_X/Y as
     /// fingers land or lift doesn't count as movement.
     last_fingers: u8,
     anchor: (i32, i32),
-    /// The touch moved or became a gesture, so it is not a tap.
+    /// The touch moved, became a gesture, or is a tap flickering back.
     spoiled: bool,
+    /// When the last tap fired (µs).
+    last_tap: Option<u64>,
 }
 
 const EV_SYN: u16 = 0;
@@ -306,8 +378,6 @@ const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
 const BTN_TOOL_QUADTAP: u16 = 0x14f;
 /// Finger travel (mm) beyond which a touch is no longer a tap.
 const TAP_MOVE_MM: f64 = 5.0;
-/// Taps closer together than this count once.
-const TAP_DEBOUNCE_MS: u128 = 350;
 
 fn tool_fingers(code: u16) -> Option<usize> {
     match code {
@@ -320,14 +390,12 @@ fn tool_fingers(code: u16) -> Option<usize> {
     }
 }
 
-/// Units per mm for an absolute axis (EVIOCGABS). Falls back to 2% of the
-/// axis range per mm when the device reports no resolution.
+/// Units per mm for an absolute axis. Falls back to 2% of the axis range per
+/// mm when the device reports no resolution.
 fn axis_resolution(file: &File, code: u16) -> f64 {
     let mut info: libc::input_absinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::input_absinfo>() as libc::c_ulong;
-    // _IOR('E', 0x40 + code, struct input_absinfo)
-    let req = (2 << 30) | (size << 16) | ((b'E' as libc::c_ulong) << 8) | (0x40 + code as libc::c_ulong);
-    let ok = unsafe { libc::ioctl(file.as_raw_fd(), req as _, &mut info) } == 0;
+    let req = libc::_IOR::<libc::input_absinfo>(b'E' as u32, 0x40 + code as u32);
+    let ok = unsafe { libc::ioctl(file.as_raw_fd(), req, &mut info) } == 0;
     if ok && info.resolution > 0 {
         info.resolution as f64
     } else if ok && info.maximum > info.minimum {
@@ -338,22 +406,26 @@ fn axis_resolution(file: &File, code: u16) -> f64 {
 }
 
 impl TapPad {
-    fn open(sysname: &str) -> std::io::Result<TapPad> {
-        let path = Path::new("/dev/input").join(sysname);
-        let file = open_touchpad(&path, libc::O_NONBLOCK | libc::O_CLOEXEC)?;
-        let res = (axis_resolution(&file, ABS_X), axis_resolution(&file, ABS_Y));
-        Ok(TapPad {
+    fn new(sysname: &str, file: File, res: (f64, f64)) -> TapPad {
+        TapPad {
             sysname: sysname.to_string(),
             file,
             res,
             tools: [false; 6],
             pos: (0, 0),
-            since: None,
-            most: 0,
+            touch: None,
             last_fingers: 0,
             anchor: (0, 0),
             spoiled: false,
-        })
+            last_tap: None,
+        }
+    }
+
+    fn open(sysname: &str) -> std::io::Result<TapPad> {
+        let path = Path::new("/dev/input").join(sysname);
+        let file = open_touchpad(&path, libc::O_NONBLOCK | libc::O_CLOEXEC)?;
+        let res = (axis_resolution(&file, ABS_X), axis_resolution(&file, ABS_Y));
+        Ok(TapPad::new(sysname, file, res))
     }
 
     /// Reads everything available; returns the finger count of each tap seen.
@@ -382,9 +454,8 @@ impl TapPad {
                     (EV_ABS, ABS_X) => self.pos.0 = ev.value,
                     (EV_ABS, ABS_Y) => self.pos.1 = ev.value,
                     (EV_SYN, 0) => {
-                        if let Some(f) = self.frame(taps, verbose) {
-                            found.push(f);
-                        }
+                        let now = ev.time.tv_sec as u64 * 1_000_000 + ev.time.tv_usec as u64;
+                        found.extend(self.frame(taps, now, verbose));
                     }
                     _ => {}
                 }
@@ -392,9 +463,9 @@ impl TapPad {
         }
     }
 
-    /// End of an evdev frame: update the touch, and report a tap when the
-    /// last finger lifts.
-    fn frame(&mut self, taps: &[Tap], verbose: bool) -> Option<u8> {
+    /// End of an evdev frame at `now` (µs): update the touch, and report a
+    /// tap when the last finger lifts.
+    fn frame(&mut self, taps: &[Tap], now: u64, verbose: bool) -> Option<u8> {
         let fingers = (1..=5).rev().find(|&f| self.tools[f]).unwrap_or(0) as u8;
         if fingers != self.last_fingers {
             self.last_fingers = fingers;
@@ -406,38 +477,58 @@ impl TapPad {
                 self.spoiled = true;
             }
         }
-        match (fingers, self.since) {
+        match (fingers, self.touch) {
             (0, None) => None,
-            (0, Some(start)) => {
-                self.since = None;
-                let ms = start.elapsed().as_millis() as u64;
-                let most = self.most;
+            (0, Some((start, most))) => {
+                self.touch = None;
+                let ms = now.saturating_sub(start) / 1000;
                 if verbose && taps.iter().any(|t| t.fingers == most) {
-                    let why = if self.spoiled { "moved or swiped" } else { "still" };
+                    let why = if self.spoiled {
+                        "moved, swiped or a dropout"
+                    } else {
+                        "still"
+                    };
                     log!("{most}-finger touch on {}: {ms} ms, {why}", self.sysname);
                 }
-                if self.spoiled {
-                    return None;
+                let tap = !self.spoiled && taps.iter().any(|t| t.fingers == most && ms <= t.max_ms);
+                if tap {
+                    self.last_tap = Some(now);
                 }
-                taps.iter().any(|t| t.fingers == most && ms <= t.max_ms).then_some(most)
+                tap.then_some(most)
             }
             (f, None) => {
-                self.since = Some(Instant::now());
-                self.most = f;
-                self.spoiled = false;
+                self.touch = Some((now, f));
+                // Fingers landing right after a tap are that tap's contact
+                // flickering back, not a second tap.
+                self.spoiled = self
+                    .last_tap
+                    .is_some_and(|t| now.saturating_sub(t) <= DROPOUT_US);
                 None
             }
-            (f, Some(_)) => {
-                self.most = self.most.max(f);
+            (f, Some((start, most))) => {
+                self.touch = Some((start, most.max(f)));
                 None
             }
         }
     }
 }
 
-fn main() {
+/// Runs the commands of every tap configured for `fingers`.
+fn fire_taps(cfg: &Config, fingers: u8, children: &mut Vec<Child>, verbose: bool) {
+    for t in cfg.taps.iter().filter(|t| t.fingers == fingers) {
+        if verbose {
+            log!("{fingers}-finger tap -> {}: {}", t.name, t.command);
+        }
+        match spawn_shell(&t.command) {
+            Ok(c) => children.push(c),
+            Err(e) => log!("{}: failed to run command: {e}", t.name),
+        }
+    }
+}
+
+fn parse_args() -> (Option<PathBuf>, bool) {
     let mut args = std::env::args().skip(1);
-    let mut config_path: Option<PathBuf> = None;
+    let mut config_path = None;
     let mut verbose = false;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -448,20 +539,24 @@ fn main() {
             "-v" | "--verbose" => verbose = true,
             "--print-config" => {
                 print!("{}", config::DEFAULT_CONFIG);
-                return;
+                std::process::exit(0);
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
-                return;
+                std::process::exit(0);
             }
             "-V" | "--version" => {
                 println!("swipedial {}", env!("CARGO_PKG_VERSION"));
-                return;
+                std::process::exit(0);
             }
             other => fail(&format!("unknown argument '{other}'\n\n{USAGE}")),
         }
     }
+    (config_path, verbose)
+}
 
+fn main() {
+    let (config_path, verbose) = parse_args();
     let (cfg, used) = Config::load(config_path.as_deref()).unwrap_or_else(|e| fail(&e));
     match &used {
         Some(p) => log!("config {}", p.display()),
@@ -474,13 +569,12 @@ fn main() {
         fail(&format!("could not assign libinput to {seat}"));
     }
 
-    let mut runners: Vec<Runner> =
-        cfg.dials.iter().map(|_| Runner { pending: 0, child: None }).collect();
+    let mut runners: Vec<Runner> = cfg.dials.iter().map(|_| Runner::default()).collect();
     let mut gesture: Option<Gesture> = None;
-    let mut ended: Option<Ended> = None;
-    let mut last_tap: Option<Instant> = None;
+    let mut ended: Option<(u64, Gesture)> = None;
     let mut pads: Vec<TapPad> = Vec::new();
     let mut tap_children: Vec<Child> = Vec::new();
+    let mut fds: Vec<libc::pollfd> = Vec::new();
     let mut touchpads = 0usize;
     let mut warned_none = false;
 
@@ -509,73 +603,50 @@ fn main() {
                     pads.retain(|p| p.sysname != dev.sysname());
                     log!("touchpad removed: {}", dev.name());
                 }
-                Event::Gesture(GestureEvent::Swipe(GestureSwipeEvent::Begin(b))) => {
-                    began = true;
-                    gesture = Some(begin(b.finger_count(), b.time_usec(), &ended, verbose, "swipe"));
-                }
-                Event::Gesture(GestureEvent::Pinch(GesturePinchEvent::Begin(b))) => {
-                    began = true;
-                    gesture = Some(begin(b.finger_count(), b.time_usec(), &ended, verbose, "pinch"));
-                }
-                Event::Gesture(GestureEvent::Swipe(GestureSwipeEvent::Update(u))) => {
-                    if let Some(g) = gesture.as_mut() {
-                        let delta = (u.dx_unaccelerated(), u.dy_unaccelerated());
-                        g.motion(&cfg, &mut runners, delta, u.time_usec(), verbose);
+                Event::Gesture(g) => match phase(&g) {
+                    Some((Phase::Begin(fingers), time)) => {
+                        began = true;
+                        gesture = Some(begin(fingers, time, ended.take(), verbose));
                     }
-                }
-                Event::Gesture(GestureEvent::Pinch(GesturePinchEvent::Update(u))) => {
-                    if let Some(g) = gesture.as_mut() {
-                        let delta = (u.dx_unaccelerated(), u.dy_unaccelerated());
-                        g.motion(&cfg, &mut runners, delta, u.time_usec(), verbose);
+                    Some((Phase::Update(dx, dy), time)) => {
+                        if let Some(g) = gesture.as_mut() {
+                            g.motion(&cfg, &mut runners, (dx, dy), time, verbose);
+                        }
                     }
-                }
-                Event::Gesture(GestureEvent::Swipe(GestureSwipeEvent::End(e))) => {
-                    ended = end(gesture.take(), e.time_usec(), verbose);
-                }
-                Event::Gesture(GestureEvent::Pinch(GesturePinchEvent::End(e))) => {
-                    ended = end(gesture.take(), e.time_usec(), verbose);
-                }
+                    Some((Phase::End, time)) => {
+                        if verbose {
+                            log!("gesture ends");
+                        }
+                        ended = gesture.take().map(|g| (time, g));
+                    }
+                    None => {}
+                },
                 _ => {}
             }
         }
 
         // Read raw touches after libinput, so a swipe that began in this
-        // batch already marks the touch as "not a tap".
-        let mut i = 0;
-        while i < pads.len() {
-            if began && pads[i].since.is_some() {
-                pads[i].spoiled = true;
+        // batch already marks the touch as "not a tap". Only pads the last
+        // poll reported (readable, or gone) need a read.
+        pads.retain_mut(|p| {
+            if began && p.touch.is_some() {
+                p.spoiled = true;
             }
-            match pads[i].read(&cfg.taps, verbose) {
+            let fd = p.file.as_raw_fd();
+            if !fds.iter().any(|f| f.fd == fd && f.revents != 0) {
+                return true;
+            }
+            match p.read(&cfg.taps, verbose) {
                 Ok(found) => {
                     for fingers in found {
-                        // A touchpad that drops every finger for one frame
-                        // would otherwise turn one tap into two.
-                        if last_tap.is_some_and(|t| t.elapsed().as_millis() < TAP_DEBOUNCE_MS) {
-                            if verbose {
-                                log!("{fingers}-finger tap ignored (too soon after the last)");
-                            }
-                            continue;
-                        }
-                        last_tap = Some(Instant::now());
-                        for t in cfg.taps.iter().filter(|t| t.fingers == fingers) {
-                            if verbose {
-                                log!("{fingers}-finger tap -> {}: {}", t.name, t.command);
-                            }
-                            match spawn_shell(&t.command) {
-                                Ok(c) => tap_children.push(c),
-                                Err(e) => log!("{}: failed to run command: {e}", t.name),
-                            }
-                        }
+                        fire_taps(&cfg, fingers, &mut tap_children, verbose);
                     }
-                    i += 1;
+                    true
                 }
-                Err(_) => {
-                    pads.remove(i);
-                }
+                Err(_) => false,
             }
-        }
-        tap_children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        });
+        tap_children.retain_mut(running);
 
         for (r, d) in runners.iter_mut().zip(&cfg.dials) {
             r.flush(d, verbose);
@@ -589,7 +660,12 @@ fn main() {
         // Sleep until input arrives. While steps are queued behind a running
         // command, also wake every 10ms to send them once it finishes.
         let waiting = runners.iter().any(|r| r.pending != 0);
-        let mut fds = vec![libc::pollfd { fd: li.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        fds.clear();
+        fds.push(libc::pollfd {
+            fd: li.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
         fds.extend(pads.iter().map(|p| libc::pollfd {
             fd: p.file.as_raw_fd(),
             events: libc::POLLIN,
@@ -603,36 +679,6 @@ fn main() {
     }
 }
 
-fn end(g: Option<Gesture>, time: u64, verbose: bool) -> Option<Ended> {
-    if verbose {
-        log!("gesture ends");
-    }
-    let g = g?;
-    let (target, speed) = match g.target {
-        Target::Dial { index, speed, .. } => (Some(index), speed),
-        _ => (None, 0.0),
-    };
-    Some(Ended { time, fingers: g.fingers, target, speed })
-}
-
-/// Speed multiplier for a dial at `speed` units/ms.
-fn gain(d: &Dial, speed: f64) -> f64 {
-    (1.0 + d.acceleration * speed).min(d.max_gain)
-}
-
-/// Travel along the dial's axis; positive is up/right unless inverted.
-fn along(d: &Dial, dx: f64, dy: f64) -> f64 {
-    let v = match d.axis {
-        Axis::Vertical => -dy,
-        Axis::Horizontal => dx,
-    };
-    if d.invert {
-        -v
-    } else {
-        v
-    }
-}
-
 fn fail(msg: &str) -> ! {
     log!("{msg}");
     std::process::exit(1);
@@ -643,94 +689,132 @@ mod tests {
     use super::*;
 
     fn pad() -> TapPad {
-        TapPad {
-            sysname: "test".into(),
-            file: File::open("/dev/null").unwrap(),
-            res: (10.0, 10.0),
-            tools: [false; 6],
-            pos: (0, 0),
-            since: None,
-            most: 0,
-            last_fingers: 0,
-            anchor: (0, 0),
-            spoiled: false,
-        }
+        TapPad::new("test", File::open("/dev/null").unwrap(), (10.0, 10.0))
     }
 
     fn taps() -> Vec<Tap> {
-        vec![Tap { name: "pp".into(), fingers: 4, max_ms: 300, command: "true".into() }]
+        vec![Tap {
+            name: "pp".into(),
+            fingers: 4,
+            max_ms: 300,
+            command: "true".into(),
+        }]
     }
 
-    /// Sets the finger count (and position) and ends a frame.
-    fn step(p: &mut TapPad, fingers: usize, pos: (i32, i32), t: &[Tap]) -> Option<u8> {
+    /// Sets the finger count and position, and ends a frame at `ms`.
+    fn step(p: &mut TapPad, fingers: usize, pos: (i32, i32), ms: u64, t: &[Tap]) -> Option<u8> {
         p.tools = [false; 6];
         if fingers > 0 {
             p.tools[fingers] = true;
         }
         p.pos = pos;
-        p.frame(t, false)
+        p.frame(t, ms * 1000, false)
     }
 
     #[test]
     fn four_finger_tap_fires() {
         let (t, mut p) = (taps(), pad());
-        for f in [1, 2, 4, 4, 3, 1] {
-            assert_eq!(step(&mut p, f, (100, 100), &t), None);
+        for (i, f) in [1, 2, 4, 4, 3, 1].into_iter().enumerate() {
+            assert_eq!(step(&mut p, f, (100, 100), 10 * i as u64, &t), None);
         }
-        assert_eq!(step(&mut p, 0, (100, 100), &t), Some(4));
+        assert_eq!(step(&mut p, 0, (100, 100), 100, &t), Some(4));
     }
 
     #[test]
     fn finger_handover_is_not_movement() {
         let (t, mut p) = (taps(), pad());
-        step(&mut p, 4, (100, 100), &t);
+        step(&mut p, 4, (100, 100), 0, &t);
         // A different finger takes over ABS_X as one lifts: a jump, not movement.
-        step(&mut p, 3, (400, 100), &t);
-        assert_eq!(step(&mut p, 0, (400, 100), &t), Some(4));
+        step(&mut p, 3, (400, 100), 50, &t);
+        assert_eq!(step(&mut p, 0, (400, 100), 100, &t), Some(4));
     }
 
     #[test]
     fn movement_spoils_tap() {
         let (t, mut p) = (taps(), pad());
-        step(&mut p, 4, (100, 100), &t);
-        step(&mut p, 4, (100, 170), &t); // 7 mm at 10 units/mm
-        assert_eq!(step(&mut p, 0, (100, 170), &t), None);
+        step(&mut p, 4, (100, 100), 0, &t);
+        step(&mut p, 4, (100, 170), 50, &t); // 7 mm at 10 units/mm
+        assert_eq!(step(&mut p, 0, (100, 170), 100, &t), None);
     }
 
     #[test]
     fn gesture_spoils_tap() {
         let (t, mut p) = (taps(), pad());
-        step(&mut p, 4, (100, 100), &t);
+        step(&mut p, 4, (100, 100), 0, &t);
         p.spoiled = true; // what main does when a swipe begins
-        assert_eq!(step(&mut p, 0, (100, 100), &t), None);
+        assert_eq!(step(&mut p, 0, (100, 100), 100, &t), None);
     }
 
     #[test]
     fn long_touch_and_wrong_count_ignored() {
         let (t, mut p) = (taps(), pad());
-        step(&mut p, 4, (100, 100), &t);
-        p.since = Some(Instant::now() - std::time::Duration::from_millis(500));
-        assert_eq!(step(&mut p, 0, (100, 100), &t), None);
-        step(&mut p, 3, (100, 100), &t);
-        assert_eq!(step(&mut p, 0, (100, 100), &t), None);
-        step(&mut p, 5, (100, 100), &t);
-        assert_eq!(step(&mut p, 0, (100, 100), &t), None);
+        step(&mut p, 4, (100, 100), 0, &t);
+        assert_eq!(step(&mut p, 0, (100, 100), 500, &t), None);
+        step(&mut p, 3, (100, 100), 1000, &t);
+        assert_eq!(step(&mut p, 0, (100, 100), 1100, &t), None);
+        step(&mut p, 5, (100, 100), 2000, &t);
+        assert_eq!(step(&mut p, 0, (100, 100), 2100, &t), None);
+    }
+
+    #[test]
+    fn tap_dropout_counts_once() {
+        let (t, mut p) = (taps(), pad());
+        step(&mut p, 4, (100, 100), 0, &t);
+        assert_eq!(step(&mut p, 0, (100, 100), 80, &t), Some(4));
+        // Contact flickers back 20 ms later: same tap.
+        step(&mut p, 4, (100, 100), 100, &t);
+        assert_eq!(step(&mut p, 0, (100, 100), 180, &t), None);
+        // A real second tap well after.
+        step(&mut p, 4, (100, 100), 1000, &t);
+        assert_eq!(step(&mut p, 0, (100, 100), 1080, &t), Some(4));
+    }
+
+    fn gesture(fingers: i32, target: Target) -> Gesture {
+        Gesture {
+            fingers,
+            start: 0,
+            target,
+        }
     }
 
     #[test]
     fn dropped_finger_continues_gesture() {
-        let prev = Some(Ended { time: 1_000_000, fingers: 4, target: Some(0), speed: 1.0 });
-        // 3 fingers 100 ms later: same swipe, still on dial 0.
-        let g = begin(3, 1_100_000, &prev, false, "swipe");
+        let dial = || Target::Dial {
+            index: 0,
+            acc: 3.0,
+            speed: 1.0,
+            last: 0,
+        };
+        // 3 fingers 100 ms later: same swipe, still on dial 0, travel kept.
+        let g = begin(3, 1_100_000, Some((1_000_000, gesture(4, dial()))), false);
         assert_eq!(g.fingers, 4);
-        assert!(matches!(g.target, Target::Dial { index: 0, .. }));
+        assert!(matches!(
+            g.target,
+            Target::Dial {
+                index: 0,
+                acc: 3.0,
+                last: 1_100_000,
+                ..
+            }
+        ));
         // Too late, or more fingers: a new gesture.
-        assert_eq!(begin(3, 1_500_000, &prev, false, "swipe").fingers, 3);
-        assert_eq!(begin(5, 1_100_000, &prev, false, "swipe").fingers, 5);
-        // Previous 4-finger gesture never picked a dial: keep 4 fingers, undecided.
-        let prev = Some(Ended { time: 1_000_000, fingers: 4, target: None, speed: 0.0 });
-        let g = begin(3, 1_050_000, &prev, false, "swipe");
+        assert_eq!(
+            begin(3, 1_500_000, Some((1_000_000, gesture(4, dial()))), false).fingers,
+            3
+        );
+        assert_eq!(
+            begin(5, 1_100_000, Some((1_000_000, gesture(4, dial()))), false).fingers,
+            5
+        );
+        // Previous 4-finger gesture never picked a dial: keep it, undecided.
+        let undecided = Target::Undecided { x: 5.0, y: 0.0 };
+        let g = begin(
+            3,
+            1_050_000,
+            Some((1_000_000, gesture(4, undecided))),
+            false,
+        );
         assert_eq!(g.fingers, 4);
-        assert!(matches!(g.target, Target::Undecided { .. }));
+        assert!(matches!(g.target, Target::Undecided { x: 5.0, .. }));
     }
 }
